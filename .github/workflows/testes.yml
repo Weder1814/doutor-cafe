@@ -9,6 +9,10 @@
 # X vermelho em "Valores e planos"  = preco ou limite divergindo entre o app e
 #                                     o servidor (o mesmo tipo de erro do
 #                                     "10 analises em cima, 15 embaixo").
+# X vermelho em "Confiabilidade do diagnostico" = a mesma foto pode voltar
+#                                     a dar doencas diferentes, ou o laudo
+#                                     voltou a sair com "dose exata", cobre
+#                                     "curativo", sem acento etc.
 # Nao faca deploy com nenhum deles vermelho.
 
 name: Testes
@@ -66,3 +70,17 @@ jobs:
       # divergencia de preco, e nao deve travar um deploy do backend.
       - name: Precos, limites e promessas dos planos
         run: node teste-valores.js
+
+  confiabilidade:
+    name: Confiabilidade do diagnostico (mesma foto, mesmo laudo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Baixar o app publicado
+        continue-on-error: true
+        run: curl -sS --max-time 30 -o index.html https://doutor-cafe-app.vercel.app/ || echo "site fora do ar — a parte do app vai pular"
+      - name: Duas leituras, duvida, cache e revisao do texto
+        run: node teste-confiabilidade.js

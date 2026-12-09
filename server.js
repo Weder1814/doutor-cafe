@@ -334,6 +334,15 @@ async function initDB() {
     } catch(ePin) {
       console.warn("⚠️ Nao foi possivel criar indice unico de PIN (provavelmente ainda ha duplicatas): " + ePin.message);
     }
+    // Laudo guardado pela impressao digital da foto — ver "CONFIABILIDADE
+    // DO DIAGNOSTICO" (08/12/2026). Mesma foto -> mesmo laudo.
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS cache_laudo (
+        chave     TEXT PRIMARY KEY,
+        valor     JSONB,
+        criado_em TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
     await pool.query(`
       CREATE TABLE IF NOT EXISTS cache_preco_cafe (
         id          INTEGER PRIMARY KEY DEFAULT 1,
@@ -2822,6 +2831,367 @@ app.get("/plano/:userId", async function(req, res) {
 });
 
 // ── DIAGNÓSTICO SSE ─── modelo = MODELO_PRODUCAO | max_tokens:3000 | stream:true ──
+// ══════════════════════════════════════════════════════════════════
+// ── CONFIABILIDADE DO DIAGNOSTICO (08/12/2026) ────────────────────
+// ══════════════════════════════════════════════════════════════════
+// CASO REAL 08/12/2026: a MESMA folha (Mogiana) foi analisada duas vezes em
+// poucos minutos. 1a vez: aureolada estagio 3/5 com "alta confianca". 2a vez:
+// cercosporiose estagio 2/5. Uma e bacteria (so cobre resolve), a outra e
+// fungo (cobre + triazol). Ja tinha acontecido em 07/09 e 28/08. As travas
+// de centro_claro/halo_largo funcionam, mas dependem de campos que o PROPRIO
+// modelo preenche — e ele preenche diferente a cada chamada (temperature 0 e
+// seed nao seguram: a variacao vem do lote nas GPUs da Alibaba).
+//
+// Texto no prompt ja foi tentado varias vezes e nao segura. Aqui a solucao e
+// estrutural, em tres partes:
+//
+//  1. MESMA FOTO -> MESMO LAUDO. O resultado final fica guardado pela
+//     impressao digital (sha256) da imagem + regiao + especie. Reenviar a
+//     mesma foto devolve o mesmo laudo, na hora, sem custo de IA.
+//
+//  2. DUAS LEITURAS INDEPENDENTES. Toda foto nova e lida duas vezes em
+//     paralelo (custo ~R$0,0026 por leitura; o tempo de espera nao muda).
+//     Se a doenca principal bate, o laudo sai normal. Se NAO bate, o app nao
+//     escolhe no sorteio: mostra a hipotese mais segura (ordem fixa em
+//     PRIORIDADE_DUVIDA), rebaixa a confianca, explica a duvida ao produtor,
+//     recomenda so produto que serve para as duas e pede foto de perto.
+//     A escolha e DETERMINISTICA: o mesmo par de leituras da sempre a mesma
+//     resposta, nao importa qual das duas chamadas terminou primeiro.
+//
+//  3. TEXTO REVISADO NO SERVIDOR. Acentos, "dose exata", "cobre curativo",
+//     unidade "hectare", decimal com ponto e o conflito potassio x magnesio
+//     sao corrigidos aqui, depois do modelo, de forma deterministica.
+//
+// Mudou alguma regra que altera o laudo? Suba VERSAO_LAUDO: isso invalida o
+// cache antigo sozinho (a versao faz parte da chave).
+var VERSAO_LAUDO = "2026-12-08a";
+var CACHE_LAUDO_DIAS = 30;
+var ESPERA_MAX_VERIFICACAO_MS = 15000; // depois que a 1a leitura termina
+
+var NUTRIENTES_DIAG = ["nitrogenio","fosforo","potassio","magnesio","calcio","enxofre","boro","zinco","ferro","manganes","cobre"];
+
+// Doencas de mancha foliar que o modelo confunde entre si. A previa ao vivo
+// (streaming) dessas fica segurada ate as duas leituras serem comparadas —
+// senao o produtor ve "cercosporiose" piscar e virar "aureolada" na tela.
+var DOENCAS_CONFUSAVEIS = ["ferrugem","cercosporiose","aureolada","phoma","ascochyta","antracnose","mancha_manteigosa","corynespora","koleroga"];
+
+// Em caso de duvida entre duas leituras, mostra a que vem PRIMEIRO nesta
+// lista. Criterio: o tratamento da escolhida nao pode piorar a situacao se a
+// outra hipotese for a verdadeira.
+//  - aureolada primeiro: o cobre dela tambem controla cercosporiose e phoma;
+//    o contrario nao vale (triazol nao faz nada em bacteria).
+//  - ferrugem logo depois: e a mais urgente do catalogo; deixar passar custa
+//    mais caro que tratar a mais.
+var PRIORIDADE_DUVIDA = ["aureolada","ferrugem","cercosporiose","phoma","mancha_manteigosa","ascochyta","antracnose","corynespora","koleroga","amarelinho","mancha_anular","bicho","acaro","cochonilha","broca"];
+
+var NOME_LEGIVEL = {
+  ferrugem:"ferrugem", cercosporiose:"cercosporiose", aureolada:"mancha aureolada", phoma:"phoma",
+  ascochyta:"mancha de ascochyta", antracnose:"antracnose", mancha_manteigosa:"mancha manteigosa",
+  corynespora:"corynespora", koleroga:"koleroga", amarelinho:"amarelinho", mancha_anular:"mancha anular",
+  bicho:"bicho-mineiro", acaro:"ácaro", cochonilha:"cochonilha", broca:"broca",
+  nitrogenio:"falta de nitrogênio", fosforo:"falta de fósforo", potassio:"falta de potássio",
+  magnesio:"falta de magnésio", calcio:"falta de cálcio", enxofre:"falta de enxofre", boro:"falta de boro",
+  zinco:"falta de zinco", ferro:"falta de ferro", manganes:"falta de manganês", cobre:"falta de cobre",
+  saudavel:"planta sem doença", sem_doenca:"nenhuma doença"
+};
+function nomeLegivel(chave){ return NOME_LEGIVEL[chave] || String(chave||"").replace(/_/g," "); }
+
+// Como separar os pares mais confundidos, em linguagem de produtor.
+var COMO_SEPARAR = {
+  "aureolada|cercosporiose": "Cercosporiose costuma ser mancha redonda com o centro branco-acinzentado; aureolada é mancha irregular, tipo respingo, com halo amarelo largo em volta.",
+  "aureolada|phoma": "Phoma escurece a borda das folhas novas e deixa a folha encurvada; aureolada tem halo amarelo largo em volta da mancha.",
+  "cercosporiose|phoma": "Cercosporiose tem centro branco-acinzentado; phoma escurece a borda das folhas novas e encurva a folha.",
+  "cercosporiose|ferrugem": "Ferrugem tem pó alaranjado na face de BAIXO da folha; cercosporiose não tem pó, tem centro branco-acinzentado.",
+  "aureolada|ferrugem": "Ferrugem tem pó alaranjado na face de BAIXO da folha; aureolada não tem pó, tem halo amarelo largo."
+};
+function chavePar(a,b){ return [a,b].sort().join("|"); }
+
+function doencaPrincipal(resultado){
+  var lista = (resultado && resultado.diagnosticos) || [];
+  for(var i=0;i<lista.length;i++){
+    var d=lista[i]; if(!d||!d.diagnostico) continue;
+    if(d.diagnostico==="saudavel") continue;
+    if(NUTRIENTES_DIAG.indexOf(d.diagnostico)>-1) continue;
+    return d.diagnostico;
+  }
+  return "sem_doenca";
+}
+function posicaoPrioridade(chave){
+  var i = PRIORIDADE_DUVIDA.indexOf(chave);
+  if(i>-1) return i;
+  if(chave==="sem_doenca") return 9999; // na duvida, nunca esconder uma doenca
+  return 500;
+}
+var ORDEM_CONFIANCA = { baixa:0, media:1, alta:2 };
+function menorConfianca(a,b){
+  var na = ORDEM_CONFIANCA[a]; var nb = ORDEM_CONFIANCA[b];
+  if(na===undefined) na=1; if(nb===undefined) nb=1;
+  return na<=nb ? (a||"media") : (b||"media");
+}
+
+// Produtos que servem para as duas hipoteses: os da escolhida cujo nome
+// tambem aparece na lista da outra. Se nao sobrar nenhum, fica so o que for
+// protetor (cobre) — nunca o sistemico de uma hipotese que pode estar errada.
+function produtosParaDuvida(escolhida, outra){
+  var listaA = PRODUTOS_POR_DIAGNOSTICO[escolhida] || [];
+  var listaB = PRODUTOS_POR_DIAGNOSTICO[outra] || [];
+  if(!listaB.length) return listaA.slice();
+  var nomesB = listaB.map(function(p){ return p.nome; });
+  var comuns = listaA.filter(function(p){ return nomesB.indexOf(p.nome)>-1; });
+  if(comuns.length) return comuns;
+  return listaA.filter(function(p){ return p.tipo==="protetor"; });
+}
+
+function textoDuvida(escolhida, outra){
+  var separar = COMO_SEPARAR[chavePar(escolhida,outra)] || "";
+  var produtos = produtosParaDuvida(escolhida, outra);
+  var frasePorque = (escolhida==="aureolada")
+    ? "O app mostra a mancha aureolada porque o cobre indicado para ela também ajuda contra a "+nomeLegivel(outra)+", e o contrário não vale: fungicida sistêmico não faz efeito em bactéria."
+    : "O app mostra a "+nomeLegivel(escolhida)+" por ser a hipótese mais segura de tratar.";
+  var fraseProduto = produtos.length
+    ? " Por isso a recomendação ficou só com o que serve para as duas."
+    : "";
+  return "Atenção: o app leu esta foto duas vezes e as leituras não bateram — uma apontou "+nomeLegivel(escolhida)+" e a outra "+nomeLegivel(outra)+". "+
+    frasePorque+fraseProduto+
+    (separar ? " Como diferenciar: "+separar : "")+
+    " Para confirmar, tire outra foto bem de perto de UMA mancha, com a folha seca e boa luz, e analise de novo. Na dúvida, mostre a folha ao seu agrônomo antes de comprar produto.";
+}
+
+// Compara as duas leituras (ja passadas pelas travas) e devolve o laudo final.
+// Deterministico: reconciliar(A,B) e reconciliar(B,A) dao a mesma doenca.
+function reconciliarLeituras(r1, r2){
+  if(!r2 || !r2.diagnosticos || !r2.diagnosticos.length) return r1;
+  if(!r1 || !r1.diagnosticos || !r1.diagnosticos.length) return r2;
+  var p1 = doencaPrincipal(r1), p2 = doencaPrincipal(r2);
+
+  if(p1===p2){
+    if(p1==="sem_doenca") return r1;
+    // Mesma doenca: confianca e a MENOR das duas (alta so se as duas
+    // disseram alta) e o estagio e o MAIOR (nao subestimar a lesao).
+    var d1 = r1.diagnosticos.filter(function(d){ return d.diagnostico===p1; })[0];
+    var d2 = r2.diagnosticos.filter(function(d){ return d.diagnostico===p2; })[0];
+    if(d1 && d2){
+      d1.confianca = menorConfianca(d1.confianca, d2.confianca);
+      var e1 = parseInt(d1.estagio,10)||1, e2 = parseInt(d2.estagio,10)||1;
+      d1.estagio = Math.max(e1,e2);
+    }
+    r1.leituras_concordaram = true;
+    return r1;
+  }
+
+  // Leituras diferentes: escolhe pela ordem fixa de prioridade.
+  var escolhida = posicaoPrioridade(p1) <= posicaoPrioridade(p2) ? p1 : p2;
+  var outra = escolhida===p1 ? p2 : p1;
+  var base = escolhida===p1 ? r1 : r2;
+  console.log("DUVIDA ENTRE LEITURAS: ["+p1+"] x ["+p2+"] -> mostrando "+escolhida);
+  if(escolhida==="sem_doenca"){ return base; } // (so acontece se as duas forem sem doenca)
+
+  var d = base.diagnosticos.filter(function(x){ return x.diagnostico===escolhida; })[0];
+  if(!d) return base;
+  if(d.confianca==="alta") d.confianca="media";
+  d.duvida_com = outra;
+  d.aviso_duvida = textoDuvida(escolhida, outra);
+  // O raciocinio do modelo foi escrito quando ele achava que tinha certeza
+  // (ex: "cercosporiose descartada com confianca alta"). Manter esse texto ao
+  // lado do aviso de duvida seria dar duas conclusoes opostas no mesmo card.
+  d.diagnostico_diferencial = d.aviso_duvida;
+  if(outra!=="sem_doenca"){
+    d.fungicidas = produtosParaDuvida(escolhida, outra).map(function(p){
+      var c={}; for(var k in p){ if(Object.prototype.hasOwnProperty.call(p,k)) c[k]=p[k]; } c.nome_comercial=null; return c;
+    });
+  }
+  base.leituras_concordaram = false;
+  return base;
+}
+
+// ── REVISAO DETERMINISTICA DO TEXTO ──────────────────────────────
+// O modelo as vezes devolve texto sem acento ("doenca", "correcao") ou com
+// erros de redacao que um agronomo pega na hora. A lista abaixo so tem
+// palavras SEM ambiguidade (ex: "esta" ficou de fora, pode ser esta/está).
+var ACENTOS = {
+  "nao":"não","entao":"então","tambem":"também","voce":"você","voces":"vocês","ja":"já","ate":"até","apos":"após","alem":"além","atraves":"através","porem":"porém",
+  "doenca":"doença","doencas":"doenças","deficiencia":"deficiência","deficiencias":"deficiências","correcao":"correção","aplicacao":"aplicação","aplicacoes":"aplicações",
+  "combinacao":"combinação","combinaçao":"combinação","reaplicacao":"reaplicação","pulverizacao":"pulverização","calibracao":"calibração","nutricao":"nutrição","adubacao":"adubação",
+  "producao":"produção","protecao":"proteção","infeccao":"infecção","evolucao":"evolução","lesoes":"lesões","lesao":"lesão","regiao":"região","situacao":"situação","condicoes":"condições","condicao":"condição",
+  "estagio":"estágio","estagios":"estágios","analise":"análise","analises":"análises","calcario":"calcário","dolomitico":"dolomítico","calcitico":"calcítico",
+  "magnesio":"magnésio","potassio":"potássio","fosforo":"fósforo","nitrogenio":"nitrogênio","calcio":"cálcio","manganes":"manganês","sulfato de magnesio":"sulfato de magnésio",
+  "sistemico":"sistêmico","sistemicos":"sistêmicos","sistematico":"sistêmico","triazois":"triazóis","fungico":"fúngico","fungica":"fúngica","bacteria":"bactéria","bacterias":"bactérias",
+  "talhao":"talhão","talhoes":"talhões","modulo":"módulo","necessario":"necessário","necessaria":"necessária","especifico":"específico","especifica":"específica",
+  "agronomo":"agrônomo","agronomico":"agronômico","rotulo":"rótulo","periodo":"período","folhas proximas":"folhas próximas","proxima":"próxima","proximo":"próximo","proximas":"próximas","proximos":"próximos",
+  "carencia":"carência","residuo":"resíduo","tecnico":"técnico","pratico":"prático","rapido":"rápido","rapida":"rápida",
+  "unico":"único","unica":"única","util":"útil","area":"área","areas":"áreas","agua":"água","solucao":"solução","media":"média","medio":"médio",
+  "superficie":"superfície","nitido":"nítido","nitida":"nítida","caracteristico":"característico","caracteristica":"característica","tipico":"típico","tipica":"típica",
+  "pH acido":"pH ácido","acido":"ácido","acida":"ácida","diagnostico":"diagnóstico","diagnosticos":"diagnósticos","patogeno":"patógeno",
+  "sera":"será","confianca":"confiança","possivel":"possível","impossivel":"impossível","visivel":"visível","visiveis":"visíveis","nivel":"nível","inicio":"início","prevencao":"prevenção","organico":"orgânico","quimico":"químico","eficiencia":"eficiência","ha dias":"há dias",
+  "presenca":"presença","a base de":"à base de","nao e":"não é"
+};
+// "media"/"medio" so devem virar "média/médio" em texto corrido, nunca no
+// campo confianca (que e chave interna). Por isso revisarTexto so e chamada
+// em campos de texto exibido.
+var _chavesAcento = Object.keys(ACENTOS).sort(function(a,b){ return b.length-a.length; });
+var _reAcento = new RegExp("(^|[^A-Za-zÀ-ÿ])("+_chavesAcento.map(function(k){ return k.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"); }).join("|")+")(?=[^A-Za-zÀ-ÿ]|$)","gi");
+function _casarCaixa(original, novo){
+  if(original===original.toUpperCase() && original!==original.toLowerCase()) return novo.toUpperCase();
+  if(original[0]===original[0].toUpperCase() && original[0]!==original[0].toLowerCase()) return novo[0].toUpperCase()+novo.slice(1);
+  return novo;
+}
+function revisarTexto(txt){
+  if(!txt || typeof txt!=="string") return txt;
+  var t = txt;
+  t = t.replace(_reAcento, function(m, antes, palavra){
+    var chave = palavra.toLowerCase();
+    var novo = ACENTOS[chave] || ACENTOS[palavra];
+    if(!novo) return m;
+    return antes + _casarCaixa(palavra, novo);
+  });
+  // Erros de redacao recorrentes
+  t = t.replace(/oxy?cloretato/gi, "oxicloreto");
+  t = t.replace(/\bna dose exata de\b/gi, "na dose de referência de");
+  t = t.replace(/\bdose exata\b/gi, "dose");
+  // Cobre e PROTETOR: impede infeccao nova, nao cura lesao que ja existe.
+  t = t.replace(/\bprotetor e curativo\b/gi, "protetor (evita novas infecções, não cura a mancha que já existe)");
+  t = t.replace(/\b(atua|age) como curativo\b/gi, "$1 como protetor");
+  // Numeros e unidades no padrao brasileiro: 2.5kg/hectare -> 2,5 kg/ha
+  t = t.replace(/(\d)\.(\d+)(?=\s?(?:-|–|kg|g|L|l|mL|ml)\b)/g, "$1,$2");
+  t = t.replace(/(\d)\s?(kg|mL|ml|L|g)\s?\/\s?hectares?\b/g, "$1 $2/ha");
+  t = t.replace(/(\d)(kg|mL|L)\b/g, "$1 $2");
+  return t;
+}
+
+// Frases que mandam AUMENTAR potassio quando o laudo achou falta de magnesio.
+// Excesso de K atrapalha a absorcao de Mg (antagonismo K x Mg) — e o mesmo
+// laudo nao pode mandar resolver um problema agravando o outro.
+var RE_REFORCO_POTASSIO = /[^.!?]*\b(refor[cç]ar|aumentar|elevar|caprichar|intensificar)\b[^.!?]*\bpot[aá]ss(io|ica|ico)[^.!?]*[.!?]?/gi;
+var FRASE_K_MG = "Não aumente o potássio sem análise de solo: excesso de potássio atrapalha a absorção do magnésio, que já está em falta nesta planta.";
+
+function revisarTextosDiagnostico(resultado){
+  if(!resultado || !resultado.diagnosticos) return resultado;
+  var temMagnesio = resultado.diagnosticos.some(function(d){ return d && d.diagnostico==="magnesio"; });
+  resultado.diagnosticos.forEach(function(d){
+    if(!d) return;
+    if(temMagnesio && d.acao && RE_REFORCO_POTASSIO.test(d.acao)){
+      RE_REFORCO_POTASSIO.lastIndex = 0;
+      d.acao = d.acao.replace(RE_REFORCO_POTASSIO, " "+FRASE_K_MG).replace(/\s{2,}/g," ").trim();
+    }
+    RE_REFORCO_POTASSIO.lastIndex = 0;
+    if(d.diagnostico==="aureolada" && d.acao && !/kasugamicina/i.test(d.acao)){
+      d.acao = d.acao.trim()+" Além do cobre, há produtos à base de kasugamicina registrados para mancha aureolada no café — confira no Agrofit e com seu agrônomo qual está liberado na sua região.";
+    }
+    ["visto","acao","diagnostico_diferencial","aviso_duvida"].forEach(function(campo){
+      if(d[campo]) d[campo] = revisarTexto(d[campo]);
+    });
+  });
+  return resultado;
+}
+
+// Pipeline completo das travas (o mesmo que ja rodava inline nos endpoints),
+// mais a revisao de texto no fim.
+function aplicarTravasDiagnostico(resultado, regiao, especieEscolhida){
+  resultado=normalizarNomesDiagnostico(resultado);
+  resultado=corrigirCorynesporaEmArabica(resultado, regiao, especieEscolhida);
+  resultado=injetarProdutosNoResultado(resultado);
+  resultado=garantirAvisoFerrugem(resultado);
+  resultado=corrigirFerrugemSemConfirmacao(resultado, especieDaRegiao(regiao, especieEscolhida));
+  resultado=corrigirCercosporioseSemCentroClaro(resultado);
+  resultado=garantirCloroseInternerval(resultado);
+  resultado=avisarCarencia(resultado);
+  resultado=focarNoPrincipal(resultado);
+  return resultado;
+}
+function resultadoVazioDiag(){
+  return {diagnosticos:[{diagnostico:"saudavel",estagio:1,confianca:"baixa",visto:"",acao:"Não foi possível analisar. Tente uma foto mais próxima e com boa luz.",fungicidas:[]}]};
+}
+// Card que pode aparecer na previa ao vivo: nao e de confianca baixa (some no
+// final pelo focarNoPrincipal) e nao e mancha foliar (espera as duas leituras).
+function visivelAoVivo(d){
+  if(!d || d.confianca==="baixa") return false;
+  var nome = normalizarNomesDiagnostico({diagnosticos:[{diagnostico:d.diagnostico}]}, true).diagnosticos[0].diagnostico;
+  return DOENCAS_CONFUSAVEIS.indexOf(nome)===-1;
+}
+function resultadoValido(r){ return !!(r && r.diagnosticos && r.diagnosticos.length); }
+
+// Leitura NAO-streaming (usada como 2a leitura no /diagnostico e nas duas
+// leituras do /diagnostico-json). Nunca lanca erro: devolve {resultado:null}.
+async function lerFotoUmaVez(imagem, tipo, contextoRegional, signal){
+  try {
+    var r = await fetch(URL_MODELO_PRODUCAO, {
+      method:"POST", signal: signal, headers: headersModeloProducao(),
+      body: JSON.stringify(corpoModeloProducao({ model:MODELO_PRODUCAO, max_tokens:3000, temperature:0,
+        messages:[
+          buildSystemMessageComCache(false, contextoRegional, INSTRUCAO_TESTE_EXTRA),
+          {role:"user",content:[{type:"image_url",image_url:{url:"data:"+tipo+";base64,"+imagem}}]}
+        ]}))
+    });
+    var d = await r.json();
+    if(d.error){ console.error("ERRO MODELO leitura:", JSON.stringify(d.error)); return { resultado:null, usage:null }; }
+    var txt = d.choices&&d.choices[0]&&d.choices[0].message ? d.choices[0].message.content : "";
+    return { resultado: extrairJSON(txt), usage: normalizarUsageOpenRouter(d.usage) };
+  } catch(e){
+    if(e && e.name!=="AbortError") console.error("ERRO leitura:", e.message);
+    return { resultado:null, usage:null };
+  }
+}
+
+function comPrazo(promessa, ms){
+  return Promise.race([ promessa, new Promise(function(ok){ setTimeout(function(){ ok({ resultado:null, usage:null, expirou:true }); }, ms); }) ]);
+}
+
+// ── CACHE DO LAUDO (mesma foto -> mesmo laudo) ───────────────────
+var _cacheLaudoMemoria = new Map(); // reserva se o banco estiver fora
+function chaveLaudo(imagem, regiao, especie, prefixo){
+  var crypto = require("crypto");
+  var h = crypto.createHash("sha256").update(String(imagem||"")).digest("hex");
+  return (prefixo||"foto")+":"+VERSAO_LAUDO+":"+h+":"+(regiao||"")+":"+(especie||"");
+}
+async function lerCacheLaudo(chave){
+  try {
+    if(pool){
+      var q = await pool.query("SELECT valor FROM cache_laudo WHERE chave=$1 AND criado_em > NOW() - ($2 || ' days')::interval", [chave, String(CACHE_LAUDO_DIAS)]);
+      if(q.rows.length) return q.rows[0].valor;
+      return null;
+    }
+  } catch(e){ console.error("lerCacheLaudo:", e.message); }
+  var m = _cacheLaudoMemoria.get(chave);
+  if(m && (Date.now()-m.t) < CACHE_LAUDO_DIAS*86400000) return m.v;
+  return null;
+}
+async function gravarCacheLaudo(chave, valor){
+  // Nao guarda laudo de falha (foto que nao deu para ler): o produtor tem
+  // que poder tentar de novo e ter outra chance.
+  try {
+    var d0 = valor && valor.diagnosticos && valor.diagnosticos[0];
+    if(d0 && d0.diagnostico==="saudavel" && d0.confianca==="baixa" && valor.diagnosticos.length===1) return;
+  } catch(e){}
+  _cacheLaudoMemoria.set(chave, { v:valor, t:Date.now() });
+  if(_cacheLaudoMemoria.size>500){ var primeira=_cacheLaudoMemoria.keys().next().value; _cacheLaudoMemoria.delete(primeira); }
+  try {
+    if(pool) await pool.query("INSERT INTO cache_laudo (chave, valor, criado_em) VALUES ($1,$2,NOW()) ON CONFLICT (chave) DO UPDATE SET valor=EXCLUDED.valor, criado_em=NOW()", [chave, valor]);
+  } catch(e){ console.error("gravarCacheLaudo:", e.message); }
+}
+function copiaProfunda(o){ return o==null ? o : JSON.parse(JSON.stringify(o)); }
+
+// Revisao deterministica do plano de acao: acentos, unidades, "dose exata",
+// "cobre curativo", fase da doenca coerente com o estagio, e potassio x
+// magnesio. Roda DEPOIS do modelo, entao nao depende de ele obedecer o prompt.
+function revisarPlano(plano, diagnosticos){
+  if(!plano || typeof plano!=="object") return plano;
+  var estagios = (diagnosticos||[]).map(function(d){ return parseInt(d.estagio,10); }).filter(function(n){ return n>=1 && n<=5; });
+  var maxEst = estagios.length ? Math.max.apply(null, estagios) : null;
+  var temMagnesio = (diagnosticos||[]).some(function(d){ return d && d.diagnostico==="magnesio"; });
+  ["resumo_geral","urgente","em_21_dias","nutricao","resumo"].forEach(function(campo){
+    var t = plano[campo]; if(!t || typeof t!=="string") return;
+    t = revisarTexto(t);
+    if(maxEst!==null && maxEst<=3){
+      t = t.replace(/est[aá]gio avan[cç]ado/gi, "estágio "+(maxEst===3?"moderado":"inicial"));
+      t = t.replace(/\bem fase avan[cç]ada\b/gi, maxEst===3?"em fase moderada":"em fase inicial");
+    }
+    if(temMagnesio){ RE_REFORCO_POTASSIO.lastIndex=0; t = t.replace(RE_REFORCO_POTASSIO, " "+FRASE_K_MG).replace(/\s{2,}/g," ").trim(); RE_REFORCO_POTASSIO.lastIndex=0; }
+    plano[campo] = t;
+  });
+  return plano;
+}
+
+
 app.post("/diagnostico", async function(req, res) {
   var tInicio = Date.now(); // instrumentacao de tempo — ver "TEMPO /diagnostico" abaixo
   var imagem  = req.body.imagem;
@@ -2840,6 +3210,8 @@ app.post("/diagnostico", async function(req, res) {
   if (bloqueio) return res.status(bloqueio.status).json(bloqueio.corpo);
 
   var contextoRegional = buildContextoRegional(regiao, altitude, false, especieEscolhida);
+  var chaveCache = chaveLaudo(imagem, regiao, especieEscolhida);
+  var laudoGuardado = await lerCacheLaudo(chaveCache);
 
   res.setHeader("Content-Type","text/event-stream");
   res.setHeader("Cache-Control","no-cache");
@@ -2853,6 +3225,19 @@ app.post("/diagnostico", async function(req, res) {
   // comecar a repassar os pedacos de verdade, em vez de acumular tudo.
   res.write(": " + new Array(8193).join(" ") + "\n\n");
 
+  // MESMA FOTO -> MESMO LAUDO (08/12/2026): se esta imagem ja foi analisada
+  // (mesma regiao/especie, dentro de CACHE_LAUDO_DIAS), devolve o laudo
+  // guardado em vez de perguntar de novo ao modelo — que poderia responder
+  // outra coisa. Sem custo de IA. Debita normalmente: para o produtor e uma
+  // analise entregue, e o contador do app tambem conta.
+  if(laudoGuardado){
+    console.log("LAUDO DO CACHE (mesma foto ja analisada) user="+userId);
+    res.write("data: "+JSON.stringify({ tipo:"fim", resultado: laudoGuardado })+"\n\n");
+    debitarAnalise(userId, "foto");
+    try { res.end(); } catch(e){}
+    return;
+  }
+
   var ping = setInterval(function(){ try { res.write(": ping\n\n"); } catch(e){ clearInterval(ping); } }, 5000);
   function encerrar() { clearInterval(ping); try { res.end(); } catch(e){} }
 
@@ -2862,6 +3247,10 @@ app.post("/diagnostico", async function(req, res) {
   // e o retry automatico do app dispara uma SEGUNDA chamada paga em paralelo.
   var abortCtrl = new AbortController();
   res.on("close", function(){ if(!res.writableEnded){ try { abortCtrl.abort(); } catch(e){} } });
+
+  // 2a LEITURA INDEPENDENTE, em paralelo com a 1a (streaming). Ver
+  // reconciliarLeituras(). Roda junto, entao o tempo de espera nao dobra.
+  var leitura2 = lerFotoUmaVez(imagem, tipo, contextoRegional, abortCtrl.signal);
 
   fetch(URL_MODELO_PRODUCAO, {
     method:"POST",
@@ -2948,7 +3337,10 @@ app.post("/diagnostico", async function(req, res) {
         // fazendo a extracao normalmente (o servidor precisa dela de qualquer
         // forma, existindo tela ao vivo ou nao — esconder aqui NAO economiza
         // processamento, so evita o "pisca e some" que confunde o produtor).
-        if(diagsParciais[k].confianca!=="baixa"){
+        // 08/12/2026: doenca de mancha foliar NAO aparece ao vivo — ela so e
+        // mostrada depois que as duas leituras forem comparadas, senao o
+        // produtor ve "cercosporiose" na previa e "aureolada" no final.
+        if(visivelAoVivo(diagsParciais[k])){
           res.write("data: "+JSON.stringify({ tipo:"diag", diag:diagsParciais[k] })+"\n\n");
         }
         parciaisEnviados++;
@@ -2988,9 +3380,12 @@ app.post("/diagnostico", async function(req, res) {
         // pra achado de confianca baixa, pelo mesmo motivo (evita "piscar e
         // sumir" quando focarNoPrincipal remove no final). injetarProdutos
         // roda so nos que efetivamente vao ser mostrados.
-        if(found[k].confianca!=="baixa"){
+        if(visivelAoVivo(found[k])){
           injetarProdutos(found[k]);
-          res.write("data: "+JSON.stringify({ tipo:"diag_completo", diag:found[k], index:k })+"\n\n");
+          // index = posicao entre os cards que o app RECEBEU ao vivo (os segurados
+          // nao contam), senao o app duplica o card em vez de substituir.
+          var idxVisivel = found.slice(0,k).filter(visivelAoVivo).length;
+          res.write("data: "+JSON.stringify({ tipo:"diag_completo", diag:found[k], index:idxVisivel })+"\n\n");
         }
         completosEnviados++;
       }
@@ -3019,7 +3414,7 @@ app.post("/diagnostico", async function(req, res) {
       });
     });
 
-    stream.on("end", function() {
+    stream.on("end", async function() {
       // TEMPO /diagnostico: separa onde o tempo esta indo de verdade.
       //   ate_fetch_ms   = tempo ate a Alibaba comecar a responder (rede +
       //                    fila do lado deles + eventual escrita de cache)
@@ -3036,9 +3431,10 @@ app.post("/diagnostico", async function(req, res) {
       console.log("TEMPO /diagnostico: modelo="+MODELO_PRODUCAO+" ate_fetch_ms="+ateFetch+" stream_ms="+duracaoStream+" total_ms="+(tFim-tInicio)+" input_tokens="+usageCapturado.input_tokens+" output_tokens="+usageCapturado.output_tokens+" cache_read="+usageCapturado.cache_read_input_tokens);
       var resultado=extrairJSON(texto);
       if(!resultado||!resultado.diagnosticos||!resultado.diagnosticos.length){
-        resultado=diagsCompletos.length?{diagnosticos:diagsCompletos}
-          :{diagnosticos:[{diagnostico:"saudavel",estagio:1,confianca:"baixa",visto:"",acao:"Nao foi possivel analisar. Tente foto mais proxima com boa luz.",fungicidas:[]}]};
+        resultado=diagsCompletos.length?{diagnosticos:diagsCompletos}:null;
       }
+      var primeiraOk = resultadoValido(resultado);
+      if(!primeiraOk) resultado = resultadoVazioDiag();
       // LOG 12/08/2026: guarda o que o modelo mandou ANTES das travas
       // determinsticas (normalizacao/ferrugem/focarNoPrincipal), pra poder
       // comparar com o resultado final. Motivo: um produtor relatou ver
@@ -3049,12 +3445,27 @@ app.post("/diagnostico", async function(req, res) {
       // "ANTES" com "DEPOIS" no log: se o nome sumiu e a confianca dele era
       // "baixa", foi o focarNoPrincipal fazendo o que deveria.
       var diagsAntes = (resultado.diagnosticos||[]).map(function(d){ return d.diagnostico+"("+d.confianca+")"; }).join(", ");
-      resultado=normalizarNomesDiagnostico(resultado);resultado=corrigirCorynesporaEmArabica(resultado, regiao, especieEscolhida);resultado=injetarProdutosNoResultado(resultado);resultado=garantirAvisoFerrugem(resultado);resultado=corrigirFerrugemSemConfirmacao(resultado, especieDaRegiao(regiao, especieEscolhida));resultado=corrigirCercosporioseSemCentroClaro(resultado);resultado=garantirCloroseInternerval(resultado);resultado=avisarCarencia(resultado);resultado=focarNoPrincipal(resultado);
+      resultado=aplicarTravasDiagnostico(resultado, regiao, especieEscolhida);
       var diagsDepois = (resultado.diagnosticos||[]).map(function(d){ return d.diagnostico+"("+d.confianca+")"; }).join(", ");
       if(diagsAntes!==diagsDepois) console.log("DIAGNOSTICOS ANTES/DEPOIS das travas — ANTES: ["+diagsAntes+"] DEPOIS: ["+diagsDepois+"]");
-      resultado=anexarReferenciaVisual(resultado);
-      res.write("data: "+JSON.stringify({ tipo:"fim", resultado })+"\n\n");
       logUsoAnalise(userId, "foto", MODELO_PRODUCAO_LOG, usageCapturado, regiao);
+
+      // Compara com a 2a leitura (espera no maximo ESPERA_MAX_VERIFICACAO_MS
+      // a mais; se ela nao vier, segue so com a 1a e NAO guarda no cache).
+      var l2 = await comPrazo(leitura2, ESPERA_MAX_VERIFICACAO_MS);
+      if(l2.usage) logUsoAnalise(userId, "foto-verificacao", MODELO_PRODUCAO_LOG, l2.usage, regiao);
+      var duasLeituras = false;
+      if(resultadoValido(l2.resultado)){
+        var r2 = aplicarTravasDiagnostico(l2.resultado, regiao, especieEscolhida);
+        if(primeiraOk){ resultado = reconciliarLeituras(resultado, r2); duasLeituras = true; }
+        else { resultado = r2; } // 1a falhou: a 2a vira a unica leitura
+      } else {
+        console.log("VERIFICACAO: 2a leitura indisponivel"+(l2.expirou?" (passou do prazo)":"")+" — laudo com uma leitura so");
+      }
+      resultado=revisarTextosDiagnostico(resultado);
+      resultado=anexarReferenciaVisual(resultado);
+      if(duasLeituras) gravarCacheLaudo(chaveCache, copiaProfunda(resultado));
+      res.write("data: "+JSON.stringify({ tipo:"fim", resultado })+"\n\n");
       debitarAnalise(userId, "foto");
       encerrar();
     });
@@ -3882,31 +4293,28 @@ app.post("/diagnostico-json", async function(req, res) {
   var bloqueio = await bloquearSeSemAnalises(userId);
   if (bloqueio) return res.status(bloqueio.status).json(bloqueio.corpo);
   var contextoRegional=buildContextoRegional(regiao,altitude,false, especieEscolhida);
+  // 08/12/2026: mesmas garantias do /diagnostico — mesma foto devolve o mesmo
+  // laudo, e cada foto nova e lida DUAS vezes em paralelo e comparada.
+  var chaveCache = chaveLaudo(imagem, regiao, especieEscolhida);
+  var laudoGuardado = await lerCacheLaudo(chaveCache);
+  if(laudoGuardado){ console.log("LAUDO DO CACHE (json) user="+userId); debitarAnalise(userId, "foto"); return res.json(laudoGuardado); }
   var abortCtrl = new AbortController();
   res.on("close", function(){ if(!res.writableEnded){ try { abortCtrl.abort(); } catch(e){} } });
   try {
-    var r=await fetch(URL_MODELO_PRODUCAO,{
-      method:"POST",
-      signal: abortCtrl.signal,
-      headers: headersModeloProducao(),
-      body:JSON.stringify(corpoModeloProducao({model:MODELO_PRODUCAO,max_tokens:3000,temperature:0,
-        messages:[
-          buildSystemMessageComCache(false, contextoRegional, INSTRUCAO_TESTE_EXTRA),
-          {role:"user",content:[
-            {type:"image_url",image_url:{url:"data:"+tipo+";base64,"+imagem}}
-        ]}]}))
-    });
-    var d=await r.json();
-    if(d.error) console.error("ERRO MODELO /diagnostico-json:", JSON.stringify(d.error));
-    var txt=d.choices&&d.choices[0]&&d.choices[0].message?d.choices[0].message.content:"";
-    var resultado=extrairJSON(txt);
-    if(!resultado&&!d.error) console.error("ERRO PARSE /diagnostico-json — texto recebido:", txt);
-    if(!resultado||!resultado.diagnosticos||resultado.diagnosticos.length===0){
-      resultado={diagnosticos:[{diagnostico:"saudavel",estagio:1,confianca:"baixa",visto:"",acao:"Nao foi possivel analisar. Tente uma foto mais clara.",fungicidas:[]}]};
-    }
-    resultado=normalizarNomesDiagnostico(resultado);resultado=corrigirCorynesporaEmArabica(resultado, regiao, especieEscolhida);resultado=injetarProdutosNoResultado(resultado);resultado=garantirAvisoFerrugem(resultado);resultado=corrigirFerrugemSemConfirmacao(resultado, especieDaRegiao(regiao, especieEscolhida));resultado=corrigirCercosporioseSemCentroClaro(resultado);resultado=garantirCloroseInternerval(resultado);resultado=avisarCarencia(resultado);resultado=focarNoPrincipal(resultado);
+    var leituras = await Promise.all([
+      lerFotoUmaVez(imagem, tipo, contextoRegional, abortCtrl.signal),
+      lerFotoUmaVez(imagem, tipo, contextoRegional, abortCtrl.signal)
+    ]);
+    leituras.forEach(function(l, i){ if(l.usage) logUsoAnalise(userId, i===0?"foto":"foto-verificacao", MODELO_PRODUCAO_LOG, l.usage, regiao); });
+    var validas = leituras.filter(function(l){ return resultadoValido(l.resultado); })
+                          .map(function(l){ return aplicarTravasDiagnostico(l.resultado, regiao, especieEscolhida); });
+    var resultado;
+    if(validas.length===2) resultado = reconciliarLeituras(validas[0], validas[1]);
+    else if(validas.length===1) resultado = validas[0];
+    else { console.error("ERRO /diagnostico-json: nenhuma leitura valida"); resultado = aplicarTravasDiagnostico(resultadoVazioDiag(), regiao, especieEscolhida); }
+    resultado=revisarTextosDiagnostico(resultado);
     resultado=anexarReferenciaVisual(resultado);
-    logUsoAnalise(userId, "foto", MODELO_PRODUCAO_LOG, normalizarUsageOpenRouter(d.usage), regiao);
+    if(validas.length===2) gravarCacheLaudo(chaveCache, copiaProfunda(resultado));
     debitarAnalise(userId, "foto");
     res.json(resultado);
   } catch(e) { console.error("ERRO EXCECAO /diagnostico-json:", e.message); res.status(500).json({ erro:e.message }); }
@@ -4040,11 +4448,19 @@ app.post("/plano-acao", async function(req, res) {
     if(ALIASES_DIAGNOSTICO[chave]) chave = ALIASES_DIAGNOSTICO[chave];
     if(DIAGNOSTICOS_VALIDOS.indexOf(chave) === -1) return null; // fora do vocabulario: descarta
     var est = parseInt(d.estagio, 10);
+    // duvida_com (08/12/2026): quando as duas leituras da foto nao bateram, o
+    // laudo traz a outra hipotese. Tambem passa pelo vocabulario fixo — nada
+    // de texto livre do cliente chega ao modelo.
+    var duvida = String(d.duvida_com||"").toLowerCase().trim();
+    if(ALIASES_DIAGNOSTICO[duvida]) duvida = ALIASES_DIAGNOSTICO[duvida];
+    if(DIAGNOSTICOS_VALIDOS.indexOf(duvida) === -1 || duvida === chave) duvida = null;
     return {
       diagnostico: chave,
       estagio: (est >= 1 && est <= 5) ? est : "nao informado",
+      duvida_com: duvida,
       // produtos vem SEMPRE da tabela do servidor, nunca do corpo da requisicao
-      fungicidas: (PRODUTOS_POR_DIAGNOSTICO[chave] || []).map(function(prod){
+      // (em duvida, so os que servem para as duas hipoteses)
+      fungicidas: (duvida ? produtosParaDuvida(chave, duvida) : (PRODUTOS_POR_DIAGNOSTICO[chave] || [])).map(function(prod){
         return { nome:prod.nome, tipo:prod.tipo, dose_min:prod.dose_min, dose_max:prod.dose_max, unidade:prod.unidade, por:prod.por };
       })
     };
@@ -4057,7 +4473,7 @@ app.post("/plano-acao", async function(req, res) {
     var f=d.fungicidas&&d.fungicidas.length>0
       ?d.fungicidas.map(function(f){
           var dose=(f.dose_min!=null&&f.dose_max!=null&&f.unidade&&f.por)
-            ?" DOSE EXATA A USAR: "+f.dose_min+"-"+f.dose_max+f.unidade+"/"+f.por+" (NAO altere esta dose nem a unidade)"
+            ?" DOSE DE REFERENCIA: "+f.dose_min+"-"+f.dose_max+" "+f.unidade+"/ha (NAO altere esta faixa nem a unidade)"
             :"";
           // 07/09/2026: era (f.nome_comercial||f.nome). Alem de o servidor ja
           // zerar nome_comercial em injetarProdutos(), este objeto voltava
@@ -4069,7 +4485,9 @@ app.post("/plano-acao", async function(req, res) {
         }).join("; ")
       :"sem fungicida indicado";
     var cat=CATEGORIA_DIAGNOSTICO[d.diagnostico]||"categoria nao especificada — nao presuma, use so o nome";
-    return (i+1)+". "+d.diagnostico+" ["+cat+"] estagio "+d.estagio+" — produtos individuais: "+f;
+    var fase = (typeof d.estagio==="number") ? (d.estagio<=2?"inicial":(d.estagio===3?"moderado":"avancado")) : "nao informado";
+    var duvidaTxt = d.duvida_com ? " [EM DUVIDA com "+d.duvida_com+": as duas leituras da foto nao bateram. Diga isso ao produtor em uma frase, recomende SO os produtos listados (servem para as duas hipoteses) e NAO recomende fungicida sistemico/triazol]" : "";
+    return (i+1)+". "+d.diagnostico+" ["+cat+"] estagio "+d.estagio+" (fase "+fase+")"+duvidaTxt+" — produtos individuais: "+f;
   }).join("\n");
 
   var sistemaStatic =
@@ -4083,7 +4501,11 @@ app.post("/plano-acao", async function(req, res) {
 "4. PERMITIDO: Tiofanato Metilico com qualquer outro produto.\n"+
 "5. Intervalo minimo: 14-21 dias.\n\n"+
 "NUNCA cite nomes comerciais/marcas (proprios ou de memoria) nesta secao ou em qualquer campo de resposta — use somente nomes genericos (ingrediente ativo) e grupo quimico/mecanismo de acao.\n\n"+
-"DOSE DOS PRODUTOS: quando um produto individual vier com 'DOSE EXATA A USAR', copie exatamente esse valor e unidade (kg ou L, conforme informado) ao mencionar a dose nos campos urgente/em_21_dias. NUNCA troque a unidade (ex: nao converta kg para mL) nem cite uma dose diferente da fornecida — voce nao tem acesso a bula do produto, use apenas o valor dado.\n\n"+
+"DOSE DOS PRODUTOS: quando um produto individual vier com 'DOSE DE REFERENCIA', cite exatamente essa faixa e unidade (kg ou L por ha) ao mencionar a dose nos campos urgente/em_21_dias, seguida de '(confirme na bula do produto que comprar)'. NUNCA escreva 'dose exata'. NUNCA troque a unidade (ex: nao converta kg para mL) nem cite uma dose diferente da fornecida — voce nao tem acesso a bula do produto, use apenas o valor dado.\n\n"+
+"COBRE E PROTETOR, NAO CURATIVO (08/12/2026): fungicida/bactericida cuprico (oxicloreto ou hidroxido de cobre) PROTEGE as folhas de infeccao nova; ele NAO cura a mancha que ja existe. NUNCA escreva que o cobre e 'curativo' ou que 'cura' a lesao.\n\n"+
+"FASE DA DOENCA: cada diagnostico vem com a fase (inicial, moderado, avancado) calculada do estagio. Use EXATAMENTE essa palavra. Estagio 3 e 'moderado' — NUNCA chame estagio 1, 2 ou 3 de 'avancado'.\n\n"+
+"POTASSIO x MAGNESIO: se a lista tiver deficiencia de magnesio, NUNCA recomende reforcar/aumentar potassio — excesso de potassio atrapalha a absorcao de magnesio.\n\n"+
+"ACENTUACAO: escreva em portugues do Brasil com TODOS os acentos (doença, correção, magnésio, análise, calcário, sistêmico, você, não, já). Numeros decimais com virgula (2,5 kg/ha), nunca com ponto.\n\n"+
 "CATEGORIA DE CADA DIAGNOSTICO: cada item da lista vem com sua categoria entre colchetes (ex: [doenca fungica], [doenca BACTERIANA], [praga], [deficiencia nutricional]). USE ESSA CATEGORIA EXATA no resumo_geral e demais campos — NUNCA infira ou generalize a categoria pelo tipo de produto usado (ex: dois problemas tratados ambos com cuprico NAO significa que sao da mesma categoria biologica).\n\n"+
 "REGRA DO CAMPO NUTRICAO — EVITAR INVENCAO:\n"+
 "REGRA UNICA E ABSOLUTA: so mencione um nutriente PELO NOME se esse nutriente aparecer EXPLICITAMENTE na lista de diagnosticos recebida. Sem excecao. Se a lista nao traz nenhuma deficiencia, escreva 'Nenhuma deficiencia nutricional diagnosticada. Recomenda-se analise foliar/solo periodica.' ou deixe o campo vazio.\n"+
@@ -4115,6 +4537,13 @@ app.post("/plano-acao", async function(req, res) {
 "{\"resumo_geral\":\"...\",\"urgente\":\"...\",\"em_21_dias\":\"...\",\"nutricao\":\"...\",\"resumo\":\"frase curta\"}";
 
   var promptUsuario = regiaoCtx+"\n\nDiagnostico encontrou:\n"+resumoDiags;
+
+  // MESMO LAUDO -> MESMO PLANO (08/12/2026). O plano depende so da lista
+  // (diagnostico, estagio, duvida) e da regiao; guardar evita que o mesmo
+  // laudo gere textos diferentes a cada vez.
+  var chavePlano = chaveLaudo(promptUsuario, "", "", "plano");
+  var planoGuardado = await lerCacheLaudo(chavePlano);
+  if(planoGuardado) return res.json(planoGuardado);
 
   // ── CORRIGIDO 12/08/2026 — NAO voltar para req.on("close") ──────
   // Era: req.on("close", function(){ abortCtrl.abort(); });
@@ -4161,6 +4590,10 @@ app.post("/plano-acao", async function(req, res) {
       console.error("ERRO PARSE /plano-acao — texto recebido:", txt);
     }
     logUsoAnalise(userId, "plano-acao", MODELO_PRODUCAO_LOG, normalizarUsageOpenRouter(d.usage), regiao);
+    if(resultado){
+      resultado = revisarPlano(resultado, diagnosticos);
+      if(resultado.urgente || resultado.resumo_geral) gravarCacheLaudo(chavePlano, copiaProfunda(resultado));
+    }
     res.json(resultado||{ resumo_geral:"", urgente:"", em_21_dias:"", nutricao:"", resumo:"", erro:"Nao foi possivel gerar o plano. Tente novamente." });
   } catch(e) {
     console.error("ERRO EXCECAO /plano-acao:", e.message);
@@ -5569,7 +6002,7 @@ function corrigirCorynesporaEmArabica(resultado, regiao, especieEscolhida) {
 //
 // Vai no campo 'acao' de proposito: e o unico lugar que aparece no app sem
 // depender de deploy novo do frontend chegar no aparelho do produtor.
-var AVISO_CARENCIA = "Antes de aplicar, confira a CARENCIA na bula (quantos dias antes da colheita voce precisa parar). Se a lavoura ja esta com fruto, isso decide se pode aplicar agora: produto aplicado dentro da carencia deixa residuo no cafe e pode reprovar o lote na venda.";
+var AVISO_CARENCIA = "Antes de aplicar, confira a CARÊNCIA na bula (quantos dias antes da colheita você precisa parar). Se a lavoura já está com fruto, isso decide se pode aplicar agora: produto aplicado dentro da carência deixa resíduo no café e pode reprovar o lote na venda.";
 
 // ── TRAVA: CLOROSE INTERNERVAL NAO PODE SUMIR ────────────────────
 // CRIADA 07/09/2026 apos teste de campo. Caso real: folha com duas lesoes de
@@ -5612,7 +6045,7 @@ function avisarCarencia(resultado) {
   if(!resultado || !resultado.diagnosticos) return resultado;
   resultado.diagnosticos.forEach(function(d){
     if(!d || !d.fungicidas || !d.fungicidas.length) return;   // sem quimico, sem carencia
-    if((d.acao||"").indexOf("CARENCIA") > -1) return;         // ja avisado
+    if(/CAR[EÊ]NCIA/i.test(d.acao||"")) return;               // ja avisado (com ou sem acento)
     d.acao = (d.acao ? d.acao.trim() + " " : "") + AVISO_CARENCIA;
   });
   return resultado;

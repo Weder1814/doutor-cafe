@@ -113,6 +113,11 @@ confere(!/sistematico/i.test(t2), "'sistematico' corrigido");
 confere(/Oxicloreto/.test(ctx.revisarTexto("oxycloretato de cobre")) === false && /oxicloreto/.test(ctx.revisarTexto("oxycloretato de cobre")), "oxycloretato -> oxicloreto");
 confere(ctx.revisarTexto("NAO aplique") === "NÃO aplique", "respeita MAIUSCULAS (NAO -> NÃO)");
 confere(ctx.revisarTexto("Tebuconazol 200SC") === "Tebuconazol 200SC", "nao mexe na formulacao do produto (200SC)");
+// 10/12/2026: frases reais dos laudos de 10/12
+confere(ctx.revisarTexto("Não recomende potássio, pois o excesso atrapalha a absorcao do magnésio.") === "Evite aumentar o potássio, pois o excesso atrapalha a absorção do magnésio.", "regra do prompt vira conselho ao produtor ('Evite aumentar o potássio') e absorcao -> absorção");
+confere(/periódica/.test(ctx.revisarTexto("análise foliar/solo periodica")), "periodica -> periódica");
+confere(ctx.revisarTexto("oxychloride de cobre") === "oxicloreto de cobre", "palavra em inglês (oxychloride) vira oxicloreto");
+confere(/cúprico/.test(ctx.revisarTexto("protetor cuprico")) && /Metílico/.test(ctx.revisarTexto("Tiofanato Metilico")), "cuprico -> cúprico, Metilico -> Metílico");
 
 console.log("\n6. Potassio x magnesio no mesmo laudo");
 var km = ctx.revisarTextosDiagnostico(laudo([Object.assign({}, aureo, { acao: "Aplicar cobre. Reforçar o manejo de adubação potássica, pois plantas com deficiência de K são mais suscetíveis. Monitorar." }), mg]));
@@ -153,6 +158,8 @@ confere(!/DOSE EXATA/.test(rPlano), "/plano-acao: não manda mais 'DOSE EXATA' a
 confere(/duvida_com/.test(rPlano) && /produtosParaDuvida\(/.test(rPlano), "/plano-acao: em dúvida, só produtos que servem para as duas");
 confere(/revisarPlano\(/.test(rPlano) && /lerCacheLaudo\(chavePlano\)/.test(rPlano), "/plano-acao: revisa o texto e repete o plano para o mesmo laudo");
 confere(/CREATE TABLE IF NOT EXISTS cache_laudo/.test(srv), "tabela cache_laudo criada no boot");
+confere(/laudoGuardado = revisarTextosDiagnostico\(laudoGuardado\)/.test(rDiag) && /planoGuardado = revisarPlano\(/.test(rPlano), "laudo e plano do cache passam pela revisão de texto atual");
+confere(!/refaca a analise|acinzentado classico da cercosporiose nao esta/.test(srv), "textos das travas com acento (refaça a análise, clássico, não está)");
 
 console.log("\n9. App (index.html) mostra a dúvida e os nomes com acento");
 var aFe = achar(["index.html"]);

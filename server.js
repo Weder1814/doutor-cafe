@@ -3049,7 +3049,7 @@ var ACENTOS = {
   "superficie":"superfície","nitido":"nítido","nitida":"nítida","caracteristico":"característico","caracteristica":"característica","tipico":"típico","tipica":"típica",
   "pH acido":"pH ácido","acido":"ácido","acida":"ácida","diagnostico":"diagnóstico","diagnosticos":"diagnósticos","patogeno":"patógeno",
   "sera":"será","confianca":"confiança","possivel":"possível","impossivel":"impossível","visivel":"visível","visiveis":"visíveis","nivel":"nível","inicio":"início","prevencao":"prevenção","organico":"orgânico","quimico":"químico","eficiencia":"eficiência","ha dias":"há dias",
-  "presenca":"presença","a base de":"à base de","nao e":"não é"
+  "presenca":"presença","classico":"clássico","classica":"clássica","absorcao":"absorção","periodica":"periódica","periodico":"periódico","cuprico":"cúprico","cuprica":"cúprica","refaca":"refaça","metilico":"metílico","sistemica":"sistêmica","fungicos":"fúngicos","especie":"espécie","inicio":"início","circulos":"círculos","atipica":"atípica","atipico":"atípico","traco":"traço","padrao":"padrão","conteudo":"conteúdo","agua":"água","indicio":"indício","possivel":"possível","po alaranjado":"pó alaranjado","a base de":"à base de","nao e":"não é"
 };
 // "media"/"medio" so devem virar "média/médio" em texto corrido, nunca no
 // campo confianca (que e chave interna). Por isso revisarTexto so e chamada
@@ -3072,6 +3072,11 @@ function revisarTexto(txt){
   });
   // Erros de redacao recorrentes
   t = t.replace(/oxy?cloretato/gi, "oxicloreto");
+  t = t.replace(/\boxychloride\b/gi, "oxicloreto");
+  t = t.replace(/\bcopper hydroxide\b/gi, "hidróxido de cobre");
+  // 10/12/2026: o modelo as vezes repete a REGRA do prompt para o produtor
+  // ("Nao recomende potassio, pois..."). Para quem le, vira conselho.
+  t = t.replace(/\bN[ãa]o recomende (o )?pot[áa]ssio\b/g, "Evite aumentar o potássio");
   t = t.replace(/\bna dose exata de\b/gi, "na dose de referência de");
   t = t.replace(/\bdose exata\b/gi, "dose");
   // Cobre e PROTETOR: impede infeccao nova, nao cura lesao que ja existe.
@@ -3262,6 +3267,9 @@ app.post("/diagnostico", async function(req, res) {
   // analise entregue, e o contador do app tambem conta.
   if(laudoGuardado){
     console.log("LAUDO DO CACHE (mesma foto ja analisada) user="+userId);
+    // revisarTexto de novo: laudo guardado antes de uma melhoria no texto
+    // tambem sai corrigido (a revisao nao muda o diagnostico, so a redacao).
+    try { laudoGuardado = revisarTextosDiagnostico(laudoGuardado); } catch(e){}
     res.write("data: "+JSON.stringify({ tipo:"fim", resultado: laudoGuardado })+"\n\n");
     debitarAnalise(userId, "foto");
     try { res.end(); } catch(e){}
@@ -4343,7 +4351,7 @@ app.post("/diagnostico-json", async function(req, res) {
   // laudo, e cada foto nova e lida DUAS vezes em paralelo e comparada.
   var chaveCache = chaveLaudo(imagem, regiao, especieEscolhida);
   var laudoGuardado = await lerCacheLaudo(chaveCache);
-  if(laudoGuardado){ console.log("LAUDO DO CACHE (json) user="+userId); debitarAnalise(userId, "foto"); return res.json(laudoGuardado); }
+  if(laudoGuardado){ console.log("LAUDO DO CACHE (json) user="+userId); try { laudoGuardado = revisarTextosDiagnostico(laudoGuardado); } catch(e){} debitarAnalise(userId, "foto"); return res.json(laudoGuardado); }
   var abortCtrl = new AbortController();
   res.on("close", function(){ if(!res.writableEnded){ try { abortCtrl.abort(); } catch(e){} } });
   try {
@@ -4589,7 +4597,7 @@ app.post("/plano-acao", async function(req, res) {
   // laudo gere textos diferentes a cada vez.
   var chavePlano = chaveLaudo(promptUsuario, "", "", "plano");
   var planoGuardado = await lerCacheLaudo(chavePlano);
-  if(planoGuardado) return res.json(planoGuardado);
+  if(planoGuardado){ try { planoGuardado = revisarPlano(planoGuardado, diagnosticos); } catch(e){} return res.json(planoGuardado); }
 
   // ── CORRIGIDO 12/08/2026 — NAO voltar para req.on("close") ──────
   // Era: req.on("close", function(){ abortCtrl.abort(); });
@@ -4640,7 +4648,7 @@ app.post("/plano-acao", async function(req, res) {
       resultado = revisarPlano(resultado, diagnosticos);
       if(resultado.urgente || resultado.resumo_geral) gravarCacheLaudo(chavePlano, copiaProfunda(resultado));
     }
-    res.json(resultado||{ resumo_geral:"", urgente:"", em_21_dias:"", nutricao:"", resumo:"", erro:"Nao foi possivel gerar o plano. Tente novamente." });
+    res.json(resultado||{ resumo_geral:"", urgente:"", em_21_dias:"", nutricao:"", resumo:"", erro:"Não foi possível gerar o plano. Tente novamente." });
   } catch(e) {
     console.error("ERRO EXCECAO /plano-acao:", e.message);
     res.status(500).json({ resumo_geral:"", urgente:"", em_21_dias:"", nutricao:"", resumo:"", erro:"Erro de conexao. Tente novamente." });
@@ -6114,7 +6122,7 @@ function corrigirCercosporioseSemCentroClaro(resultado) {
       // tem efeito nenhum, entao o produtor precisa saber que a duvida existe.
       if(d.diagnostico==="cercosporiose" && d.confianca==="alta"){
         d.confianca="media";
-        d.diagnostico_diferencial="Aureolada (bacteriana) tambem entra na duvida: o centro branco-acinzentado, que e o traco decisivo da cercosporiose, nao foi confirmado nesta foto. Se a mancha for parda uniforme sem centro claro, fungicida sistemico nao resolve. "+(d.diagnostico_diferencial||"");
+        d.diagnostico_diferencial="Aureolada (bacteriana) também entra na dúvida: o centro branco-acinzentado, que é o traço decisivo da cercosporiose, não foi confirmado nesta foto. Se a mancha for parda uniforme sem centro claro, fungicida sistêmico não resolve. "+(d.diagnostico_diferencial||"");
       }
       delete d.centro_claro_confirmado; return;
     }
@@ -6138,7 +6146,7 @@ function corrigirCercosporioseSemCentroClaro(resultado) {
       // Sem centro branco E sem halo largo: continua cercosporiose (forma
       // inicial/atipica), mas nao pode ostentar confianca alta.
       if(d.confianca==="alta") d.confianca="media";
-      d.diagnostico_diferencial="O centro branco-acinzentado classico da cercosporiose nao esta confirmado nesta foto, o que e comum em lesao inicial. Aureolada (bacteriana) foi considerada e descartada porque o halo destas lesoes nao e largo e difuso como o dela. Se surgirem manchas com halo amarelo bem largo e formato de respingo no talhao, refaca a analise.";
+      d.diagnostico_diferencial="O centro branco-acinzentado clássico da cercosporiose não está confirmado nesta foto, o que é comum em lesão inicial. Aureolada (bacteriana) foi considerada e descartada porque o halo destas lesões não é largo e difuso como o dela. Se surgirem manchas com halo amarelo bem largo e formato de respingo no talhão, refaça a análise.";
       delete d.centro_claro_confirmado; delete d.halo_largo_confirmado; return;
     }
     if(d.diagnostico==="cercosporiose" && d.centro_claro_confirmado===false && haloLargo){
@@ -6150,7 +6158,7 @@ function corrigirCercosporioseSemCentroClaro(resultado) {
       // terminava dizendo que "o formato favorece a hipotese fungica". Duas
       // conclusoes opostas no mesmo cartao, e a errada por ultimo, que e a que
       // fica na cabeca de quem le. Agora a trava SUBSTITUI o raciocinio velho.
-      d.diagnostico_diferencial="Cercosporiose tambem foi considerada pelo padrao geral da lesao, mas o centro branco-acinzentado — traco decisivo dela — nao foi confirmado nesta foto. Por isso o app trata como aureolada, que e bacteriana: se estiver errado e for cercosporiose, o cobre indicado tambem ajuda; ja o contrario nao vale, porque fungicida sistemico nao tem efeito nenhum em bacteria. Se aparecer centro claro nitido em outras manchas do talhao, refaca a analise.";
+      d.diagnostico_diferencial="Cercosporiose também foi considerada pelo padrão geral da lesão, mas o centro branco-acinzentado — traço decisivo dela — não foi confirmado nesta foto. Por isso o app trata como aureolada, que é bacteriana: se estiver errado e for cercosporiose, o cobre indicado também ajuda; já o contrário não vale, porque fungicida sistêmico não tem efeito nenhum em bactéria. Se aparecer centro claro nítido em outras manchas do talhão, refaça a análise.";
       // (o raciocinio anterior do modelo e descartado de proposito)
       d.diagnostico="aureolada";
       if(d.confianca==="alta") d.confianca="media";
@@ -6163,7 +6171,7 @@ function corrigirCercosporioseSemCentroClaro(resultado) {
     } else if(d.diagnostico==="aureolada" && d.centro_claro_confirmado===true){
       // Caminho inverso, mais raro: modelo disse aureolada mas confirmou o
       // centro claro que so cercosporiose tem — corrige na outra direcao.
-      d.diagnostico_diferencial="Aureolada tambem foi considerada, mas a mancha tem centro branco-acinzentado confirmado, que e o traco decisivo da cercosporiose. "+(d.diagnostico_diferencial||"");
+      d.diagnostico_diferencial="Aureolada também foi considerada, mas a mancha tem centro branco-acinzentado confirmado, que é o traço decisivo da cercosporiose. "+(d.diagnostico_diferencial||"");
       d.diagnostico="cercosporiose";
       if(d.confianca==="alta") d.confianca="media";
       injetarProdutos(d);
@@ -6197,7 +6205,7 @@ function corrigirFerrugemSemConfirmacao(resultado, especie) {
       d.diagnostico="mancha_manteigosa";
       if(d.confianca==="alta") d.confianca="media";
       d.diagnostico_diferencial=suspeitaFerrugem.trim();
-      d.acao="Fotografe a face de baixo (inferior) desta folha para descartar ferrugem antes de tratar. "+AVISO_FACE_BAIXO+"Se nao houver po alaranjado que suja o dedo, trate como mancha manteigosa: "+(d.acao||"aplicar fungicida sistemico + protetor.");
+      d.acao="Fotografe a face de baixo (inferior) desta folha para descartar ferrugem antes de tratar. "+AVISO_FACE_BAIXO+"Se não houver pó alaranjado que suja o dedo, trate como mancha manteigosa: "+(d.acao||"aplicar fungicida sistêmico + protetor.");
       d.fungicidas=PRODUTOS_MANCHA_MANTEIGOSA;
     }
     delete d.po_esporulacao_confirmado; // campo interno, nao deve vazar pro app
@@ -6218,7 +6226,7 @@ function focarNoPrincipal(resultado) {
   if(!temConfiavel) return resultado; // todos incertos — mantem todos, e a unica info que temos
   resultado.diagnosticos = resultado.diagnosticos.filter(function(d){ return d && d.confianca!=="baixa"; });
   if(resultado.diagnosticos.length===0){
-    resultado.diagnosticos=[{diagnostico:"saudavel",estagio:1,confianca:"baixa",visto:"",acao:"Nao foi possivel identificar um problema com confianca. Tente uma foto mais proxima e com boa luz.",fungicidas:[]}];
+    resultado.diagnosticos=[{diagnostico:"saudavel",estagio:1,confianca:"baixa",visto:"",acao:"Não foi possível identificar um problema com confiança. Tente uma foto mais próxima e com boa luz.",fungicidas:[]}];
   }
   return resultado;
 }

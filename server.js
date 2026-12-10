@@ -1483,6 +1483,28 @@ var CARTAO_SITE_ATIVO = (function(){
   return v === "1" || v === "true" || v === "sim";
 })();
 
+// ── LOG DO APP (10/12/2026) ───────────────────────────────────────
+// O app manda para ca o que da errado DO LADO DO CELULAR (erro ao montar o
+// laudo, stream que parou no meio, analise que passou do tempo). Sem isso,
+// um travamento no iPhone nao deixava rastro nenhum nos logs da Railway —
+// foi o caso de 10/12, em que o servidor respondeu em 8s e o app ficou
+// preso no spinner sem dar pista do motivo. So texto curto, sem foto.
+var _logClienteJanela = {};
+app.post("/log-cliente", function(req, res) {
+  try {
+    var b = req.body || {};
+    var uid = String(b.userId||"anonimo").slice(0,60);
+    var agora = Date.now();
+    var j = _logClienteJanela[uid] || { t: agora, n: 0 };
+    if (agora - j.t > 60000) { j.t = agora; j.n = 0; }
+    j.n++; _logClienteJanela[uid] = j;
+    if (j.n <= 10) {
+      console.log("APP ["+uid+"] "+String(b.evento||"?").slice(0,40)+": "+String(b.detalhe||"").slice(0,600).replace(/\s+/g," ")+" | "+String(b.ua||"").slice(0,120));
+    }
+  } catch(e){}
+  res.json({ ok:true });
+});
+
 app.get("/ping", function(req, res) {
   res.json({ ok:true, ts:Date.now(), gratis: ANALISES_GRATIS, cartaoSite: CARTAO_SITE_ATIVO,
              mpPublicKey: MP_PUBLIC_KEY || "" });
@@ -2866,7 +2888,11 @@ app.get("/plano/:userId", async function(req, res) {
 // cache antigo sozinho (a versao faz parte da chave).
 var VERSAO_LAUDO = "2026-12-08a";
 var CACHE_LAUDO_DIAS = 30;
-var ESPERA_MAX_VERIFICACAO_MS = 15000; // depois que a 1a leitura termina
+// 10/12/2026: era 15000. A 2a leitura roda em paralelo e costuma terminar
+// junto com a 1a; esperar ate 15s a mais deixava o produtor olhando o
+// spinner quando a Alibaba engasgava numa das chamadas. Agora, se a 2a nao
+// chegar em 4s depois da 1a, o laudo sai so com a 1a (e nao vai pro cache).
+var ESPERA_MAX_VERIFICACAO_MS = 4000;
 
 var NUTRIENTES_DIAG = ["nitrogenio","fosforo","potassio","magnesio","calcio","enxofre","boro","zinco","ferro","manganes","cobre"];
 
@@ -3103,10 +3129,14 @@ function resultadoVazioDiag(){
 }
 // Card que pode aparecer na previa ao vivo: nao e de confianca baixa (some no
 // final pelo focarNoPrincipal) e nao e mancha foliar (espera as duas leituras).
+// 10/12/2026: a versao de 08/12 SEGURAVA a previa das manchas foliares ate
+// comparar as duas leituras. Resultado em campo: o produtor ficou olhando o
+// spinner sem ver nada (antes, em 5-6s ja aparecia o card). Ver a previa e
+// depois o laudo final trocar para "duvida entre X e Y" e melhor do que
+// achar que o app travou. Por isso a previa voltou para todas as doencas;
+// so a de confianca baixa continua fora (some no final pelo focarNoPrincipal).
 function visivelAoVivo(d){
-  if(!d || d.confianca==="baixa") return false;
-  var nome = normalizarNomesDiagnostico({diagnosticos:[{diagnostico:d.diagnostico}]}, true).diagnosticos[0].diagnostico;
-  return DOENCAS_CONFUSAVEIS.indexOf(nome)===-1;
+  return !!(d && d.confianca!=="baixa");
 }
 function resultadoValido(r){ return !!(r && r.diagnosticos && r.diagnosticos.length); }
 
@@ -3415,6 +3445,12 @@ app.post("/diagnostico", async function(req, res) {
     });
 
     stream.on("end", async function() {
+     // 10/12/2026: rede de seguranca. Este handler e async (espera a 2a
+     // leitura); qualquer erro aqui dentro virava uma promessa rejeitada sem
+     // ninguem ouvindo — o "fim" nunca era enviado e o ping de 5s mantinha a
+     // conexao aberta para sempre, com o produtor preso no spinner.
+     var resultadoSeguro = null;
+     try {
       // TEMPO /diagnostico: separa onde o tempo esta indo de verdade.
       //   ate_fetch_ms   = tempo ate a Alibaba comecar a responder (rede +
       //                    fila do lado deles + eventual escrita de cache)
@@ -3446,6 +3482,7 @@ app.post("/diagnostico", async function(req, res) {
       // "baixa", foi o focarNoPrincipal fazendo o que deveria.
       var diagsAntes = (resultado.diagnosticos||[]).map(function(d){ return d.diagnostico+"("+d.confianca+")"; }).join(", ");
       resultado=aplicarTravasDiagnostico(resultado, regiao, especieEscolhida);
+      resultadoSeguro = resultado;
       var diagsDepois = (resultado.diagnosticos||[]).map(function(d){ return d.diagnostico+"("+d.confianca+")"; }).join(", ");
       if(diagsAntes!==diagsDepois) console.log("DIAGNOSTICOS ANTES/DEPOIS das travas — ANTES: ["+diagsAntes+"] DEPOIS: ["+diagsDepois+"]");
       logUsoAnalise(userId, "foto", MODELO_PRODUCAO_LOG, usageCapturado, regiao);
@@ -3468,6 +3505,15 @@ app.post("/diagnostico", async function(req, res) {
       res.write("data: "+JSON.stringify({ tipo:"fim", resultado })+"\n\n");
       debitarAnalise(userId, "foto");
       encerrar();
+     } catch(eFim) {
+      console.error("ERRO no fim do /diagnostico (laudo enviado com uma leitura so):", eFim && eFim.stack || eFim);
+      try {
+        var r = resultadoSeguro || resultadoVazioDiag();
+        res.write("data: "+JSON.stringify({ tipo:"fim", resultado: r })+"\n\n");
+        if(resultadoSeguro) debitarAnalise(userId, "foto");
+      } catch(e2){}
+      encerrar();
+     }
     });
 
     stream.on("error", function(e) {

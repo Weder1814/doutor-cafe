@@ -54,6 +54,9 @@ else {
   confere(!/d\.diagnostico\.replace\(\/_\/g," "\)/.test(fe), "app não mostra mais a chave crua do diagnóstico");
   confere(/d\.aviso_duvida/.test(fe) && /class="diag-duvida"/.test(fe), "app mostra o aviso de dúvida em destaque");
   confere(/d\.duvida_com\?/.test(fe), "resumo do topo mostra '(ou outra doença?)' quando há dúvida");
+  confere(/function avisarServidor\(/.test(fe), "app avisa o servidor quando algo dá errado no celular");
+  confere(/relogioAnaliseToda/.test(fe) && /function desistirDaAnalise\(/.test(fe), "app desiste em 45s e guarda a foto na fila (nunca spinner eterno)");
+  confere(!/\}\)\.catch\(function\(\)\{\}\);\s*\}\s*ler\(\);/.test(fe), "leitura do stream não engole mais o erro em silêncio");
 }
 
 console.log("\nRESULTADO: " + ok + " ok, " + (falhas || 1) + " falha(s)"); process.exit(1); }
@@ -136,7 +139,13 @@ function corpoRota(rota) {
 var rDiag = corpoRota("/diagnostico"), rJson = corpoRota("/diagnostico-json"), rPlano = corpoRota("/plano-acao");
 confere(/lerCacheLaudo\(chaveCache\)/.test(rDiag) && /gravarCacheLaudo\(chaveCache/.test(rDiag), "/diagnostico: mesma foto devolve o laudo guardado");
 confere(/lerFotoUmaVez\(/.test(rDiag) && /reconciliarLeituras\(/.test(rDiag), "/diagnostico: faz a 2a leitura e compara");
-confere((rDiag.match(/visivelAoVivo/g)||[]).length >= 3, "/diagnostico: segura a prévia ao vivo das manchas foliares (prévia parcial e completa)");
+confere((rDiag.match(/visivelAoVivo/g)||[]).length >= 3, "/diagnostico: prévia ao vivo passa pelo filtro visivelAoVivo (parcial e completa)");
+var fVis = srv.slice(srv.indexOf("function visivelAoVivo"), srv.indexOf("function resultadoValido"));
+confere(fVis.length > 0 && !/DOENCAS_CONFUSAVEIS/.test(fVis), "prévia de mancha foliar NÃO é mais segurada (10/12: o produtor achava que o app travou)");
+var mEsp = srv.match(/var ESPERA_MAX_VERIFICACAO_MS = (\d+)/);
+confere(mEsp && +mEsp[1] <= 5000, "espera pela 2a leitura é curta (<= 5s depois da 1a)");
+confere(/catch\(eFim\)/.test(rDiag), "/diagnostico: erro no fim ainda manda o laudo e fecha a conexão (sem spinner eterno)");
+confere(/app\.post\("\/log-cliente"/.test(srv), "servidor recebe o aviso de erro do celular (/log-cliente)");
 confere(/index:idxVisivel/.test(rDiag), "/diagnostico: índice da prévia conta só os cards enviados (sem card duplicado)");
 confere(/revisarTextosDiagnostico\(/.test(rDiag), "/diagnostico: revisa o texto antes de enviar");
 confere(/Promise\.all\(/.test(rJson) && /reconciliarLeituras\(/.test(rJson) && /lerCacheLaudo\(/.test(rJson), "/diagnostico-json: cache + duas leituras + comparação");
@@ -154,6 +163,9 @@ else {
   confere(!/d\.diagnostico\.replace\(\/_\/g," "\)/.test(fe), "app não mostra mais a chave crua do diagnóstico");
   confere(/d\.aviso_duvida/.test(fe) && /class="diag-duvida"/.test(fe), "app mostra o aviso de dúvida em destaque");
   confere(/d\.duvida_com\?/.test(fe), "resumo do topo mostra '(ou outra doença?)' quando há dúvida");
+  confere(/function avisarServidor\(/.test(fe), "app avisa o servidor quando algo dá errado no celular");
+  confere(/relogioAnaliseToda/.test(fe) && /function desistirDaAnalise\(/.test(fe), "app desiste em 45s e guarda a foto na fila (nunca spinner eterno)");
+  confere(!/\}\)\.catch\(function\(\)\{\}\);\s*\}\s*ler\(\);/.test(fe), "leitura do stream não engole mais o erro em silêncio");
 }
 
 console.log("\nRESULTADO: " + ok + " ok, " + falhas + " falha(s)");
